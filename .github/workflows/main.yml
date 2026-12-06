@@ -1,0 +1,991 @@
+name: SA Calculator C++ v2.6.0 CI and Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - '**/*.cpp'
+      - '**/*.h'
+      - '**/*.qrc'
+      - '**/*.cmake'
+      - '.github/workflows/**'
+      - 'CMakeLists.txt'
+      - 'tests/**'
+      - '.github/workflows/main.yml'
+      - 'src/services/**'
+      - 'src/storage/**'
+      - 'src/ui/**'
+      - 'scripts/**'
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sa-calculator-cpp-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source-contract-audit:
+    name: Source contract and migration readiness audit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Locate or extract project source (root, nested folder, or source ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+          find_project_root() {
+            local base="$1" candidate root
+            if [[ -f "$base/CMakeLists.txt" && -f "$base/src/tools/ToolCalculations.cpp" ]]; then
+              echo "$base"
+              return 0
+            fi
+            while IFS= read -r -d '' candidate; do
+              root="${candidate%/src/tools/ToolCalculations.cpp}"
+              if [[ -f "$root/CMakeLists.txt" && -f "$root/scripts/source_contract_audit.py" && -f "$root/tests/tool_calculation_tests.cpp" ]]; then
+                echo "$root"
+                return 0
+              fi
+            done < <(find "$base" -type f -path '*/src/tools/ToolCalculations.cpp' -print0)
+            return 1
+          }
+          PROJECT_DIR="$(find_project_root "$WORKSPACE" || true)"
+          if [[ -z "$PROJECT_DIR" ]]; then
+            ARCHIVE="$(find "$WORKSPACE" -type f -iname '*ROOT-AND-ZIP-FIXED-SOURCE*.zip' -print -quit)"
+            if [[ -z "$ARCHIVE" ]]; then
+              ARCHIVE="$(find "$WORKSPACE" -type f -iname '*CI-FINAL-SOURCE*.zip' -print -quit)"
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              while IFS= read -r candidate; do
+                ARCHIVE_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
+                if grep -qE '(^|/)CMakeLists\.txt$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)src/tools/ToolCalculations\.cpp$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/source_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/ui_micro_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)tests/tool_calculation_tests\.cpp$' <<<"$ARCHIVE_ENTRIES"; then
+                  ARCHIVE="$candidate"
+                  break
+                fi
+              done < <(find "$WORKSPACE" -type f -iname '*.zip' -print | sort -r)
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              echo 'ERROR: No C++ project source tree or source ZIP found in repository.' >&2
+              find "$WORKSPACE" -maxdepth 5 -type f | sort | head -n 250 >&2
+              exit 1
+            fi
+            echo "Extracting source archive: $ARCHIVE"
+            EXTRACT_DIR="${RUNNER_TEMP:-/tmp}/sa-calculator-source-${GITHUB_RUN_ID:-local}-${GITHUB_JOB:-job}"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+            PROJECT_DIR="$(find_project_root "$EXTRACT_DIR" || true)"
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo 'ERROR: Source archive extracted, but a valid project root was not found.' >&2
+            find "${EXTRACT_DIR:-$WORKSPACE}" -maxdepth 6 -type f | sort | head -n 250 >&2
+            exit 1
+          fi
+          if [[ "$PROJECT_DIR" != "$WORKSPACE" ]]; then
+            echo "Using project source root: $PROJECT_DIR"
+            tar --exclude='./.github' -C "$PROJECT_DIR" -cf - . | tar -C "$WORKSPACE" -xf -
+          else
+            echo "Project source is already at workspace root: $WORKSPACE"
+          fi
+          test -f "$WORKSPACE/CMakeLists.txt"
+          test -f "$WORKSPACE/scripts/source_contract_audit.py"
+          test -f "$WORKSPACE/scripts/ui_micro_contract_audit.py"
+          test -f "$WORKSPACE/tests/tool_calculation_tests.cpp"
+          test -f "$WORKSPACE/src/tools/ToolCalculations.cpp"
+          echo 'Project source root is ready.'
+      - name: Verify exact tool registry and required source files
+        run: |
+          python3 scripts/source_contract_audit.py
+          python3 scripts/ui_micro_contract_audit.py
+
+  workflow-lint:
+    name: GitHub Actions workflow validation
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+      - name: Install actionlint
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+      - name: Validate workflow syntax and expressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          GOPATH_VALUE="$(go env GOPATH)"
+          "$GOPATH_VALUE/bin/actionlint" -color .github/workflows/main.yml
+
+  portable-tool-tests:
+    name: Portable C++ tool-engine regression tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Locate or extract project source (root, nested folder, or source ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+          find_project_root() {
+            local base="$1" candidate root
+            if [[ -f "$base/CMakeLists.txt" && -f "$base/src/tools/ToolCalculations.cpp" ]]; then
+              echo "$base"
+              return 0
+            fi
+            while IFS= read -r -d '' candidate; do
+              root="${candidate%/src/tools/ToolCalculations.cpp}"
+              if [[ -f "$root/CMakeLists.txt" && -f "$root/scripts/source_contract_audit.py" && -f "$root/tests/tool_calculation_tests.cpp" ]]; then
+                echo "$root"
+                return 0
+              fi
+            done < <(find "$base" -type f -path '*/src/tools/ToolCalculations.cpp' -print0)
+            return 1
+          }
+          PROJECT_DIR="$(find_project_root "$WORKSPACE" || true)"
+          if [[ -z "$PROJECT_DIR" ]]; then
+            ARCHIVE="$(find "$WORKSPACE" -type f -iname '*ROOT-AND-ZIP-FIXED-SOURCE*.zip' -print -quit)"
+            if [[ -z "$ARCHIVE" ]]; then
+              ARCHIVE="$(find "$WORKSPACE" -type f -iname '*CI-FINAL-SOURCE*.zip' -print -quit)"
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              while IFS= read -r candidate; do
+                ARCHIVE_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
+                if grep -qE '(^|/)CMakeLists\.txt$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)src/tools/ToolCalculations\.cpp$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/source_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/ui_micro_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)tests/tool_calculation_tests\.cpp$' <<<"$ARCHIVE_ENTRIES"; then
+                  ARCHIVE="$candidate"
+                  break
+                fi
+              done < <(find "$WORKSPACE" -type f -iname '*.zip' -print | sort -r)
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              echo 'ERROR: No C++ project source tree or source ZIP found in repository.' >&2
+              find "$WORKSPACE" -maxdepth 5 -type f | sort | head -n 250 >&2
+              exit 1
+            fi
+            echo "Extracting source archive: $ARCHIVE"
+            EXTRACT_DIR="${RUNNER_TEMP:-/tmp}/sa-calculator-source-${GITHUB_RUN_ID:-local}-${GITHUB_JOB:-job}"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+            PROJECT_DIR="$(find_project_root "$EXTRACT_DIR" || true)"
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo 'ERROR: Source archive extracted, but a valid project root was not found.' >&2
+            find "${EXTRACT_DIR:-$WORKSPACE}" -maxdepth 6 -type f | sort | head -n 250 >&2
+            exit 1
+          fi
+          if [[ "$PROJECT_DIR" != "$WORKSPACE" ]]; then
+            echo "Using project source root: $PROJECT_DIR"
+            tar --exclude='./.github' -C "$PROJECT_DIR" -cf - . | tar -C "$WORKSPACE" -xf -
+          else
+            echo "Project source is already at workspace root: $WORKSPACE"
+          fi
+          test -f "$WORKSPACE/CMakeLists.txt"
+          test -f "$WORKSPACE/scripts/source_contract_audit.py"
+          test -f "$WORKSPACE/scripts/ui_micro_contract_audit.py"
+          test -f "$WORKSPACE/tests/tool_calculation_tests.cpp"
+          test -f "$WORKSPACE/src/tools/ToolCalculations.cpp"
+          echo 'Project source root is ready.'
+      - name: Report compiler version
+        run: g++ --version
+      - name: Compile with strict warnings
+        run: >-
+          g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror
+          tests/tool_calculation_tests.cpp src/tools/ToolCalculations.cpp
+          -o sa_tool_tests
+      - name: Run tool-engine tests
+        run: ./sa_tool_tests
+
+  portable-clang-tests:
+    name: Portable Clang strict-warning regression tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Locate or extract project source (root, nested folder, or source ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+          find_project_root() {
+            local base="$1" candidate root
+            if [[ -f "$base/CMakeLists.txt" && -f "$base/src/tools/ToolCalculations.cpp" ]]; then
+              echo "$base"
+              return 0
+            fi
+            while IFS= read -r -d '' candidate; do
+              root="${candidate%/src/tools/ToolCalculations.cpp}"
+              if [[ -f "$root/CMakeLists.txt" && -f "$root/scripts/source_contract_audit.py" && -f "$root/tests/tool_calculation_tests.cpp" ]]; then
+                echo "$root"
+                return 0
+              fi
+            done < <(find "$base" -type f -path '*/src/tools/ToolCalculations.cpp' -print0)
+            return 1
+          }
+          PROJECT_DIR="$(find_project_root "$WORKSPACE" || true)"
+          if [[ -z "$PROJECT_DIR" ]]; then
+            ARCHIVE="$(find "$WORKSPACE" -type f -iname '*ROOT-AND-ZIP-FIXED-SOURCE*.zip' -print -quit)"
+            if [[ -z "$ARCHIVE" ]]; then
+              ARCHIVE="$(find "$WORKSPACE" -type f -iname '*CI-FINAL-SOURCE*.zip' -print -quit)"
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              while IFS= read -r candidate; do
+                ARCHIVE_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
+                if grep -qE '(^|/)CMakeLists\.txt$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)src/tools/ToolCalculations\.cpp$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/source_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/ui_micro_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)tests/tool_calculation_tests\.cpp$' <<<"$ARCHIVE_ENTRIES"; then
+                  ARCHIVE="$candidate"
+                  break
+                fi
+              done < <(find "$WORKSPACE" -type f -iname '*.zip' -print | sort -r)
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              echo 'ERROR: No C++ project source tree or source ZIP found in repository.' >&2
+              find "$WORKSPACE" -maxdepth 5 -type f | sort | head -n 250 >&2
+              exit 1
+            fi
+            echo "Extracting source archive: $ARCHIVE"
+            EXTRACT_DIR="${RUNNER_TEMP:-/tmp}/sa-calculator-source-${GITHUB_RUN_ID:-local}-${GITHUB_JOB:-job}"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+            PROJECT_DIR="$(find_project_root "$EXTRACT_DIR" || true)"
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo 'ERROR: Source archive extracted, but a valid project root was not found.' >&2
+            find "${EXTRACT_DIR:-$WORKSPACE}" -maxdepth 6 -type f | sort | head -n 250 >&2
+            exit 1
+          fi
+          if [[ "$PROJECT_DIR" != "$WORKSPACE" ]]; then
+            echo "Using project source root: $PROJECT_DIR"
+            tar --exclude='./.github' -C "$PROJECT_DIR" -cf - . | tar -C "$WORKSPACE" -xf -
+          else
+            echo "Project source is already at workspace root: $WORKSPACE"
+          fi
+          test -f "$WORKSPACE/CMakeLists.txt"
+          test -f "$WORKSPACE/scripts/source_contract_audit.py"
+          test -f "$WORKSPACE/scripts/ui_micro_contract_audit.py"
+          test -f "$WORKSPACE/tests/tool_calculation_tests.cpp"
+          test -f "$WORKSPACE/src/tools/ToolCalculations.cpp"
+          echo 'Project source root is ready.'
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Report compiler version
+        run: clang++ --version
+      - name: Compile with Clang and strict warnings
+        run: >-
+          clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror
+          tests/tool_calculation_tests.cpp src/tools/ToolCalculations.cpp
+          -o sa_tool_tests_clang
+      - name: Run Clang regression suite
+        run: ./sa_tool_tests_clang
+
+  portable-ubsan:
+    name: Portable C++ undefined-behavior sanitizer
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Locate or extract project source (root, nested folder, or source ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+          find_project_root() {
+            local base="$1" candidate root
+            if [[ -f "$base/CMakeLists.txt" && -f "$base/src/tools/ToolCalculations.cpp" ]]; then
+              echo "$base"
+              return 0
+            fi
+            while IFS= read -r -d '' candidate; do
+              root="${candidate%/src/tools/ToolCalculations.cpp}"
+              if [[ -f "$root/CMakeLists.txt" && -f "$root/scripts/source_contract_audit.py" && -f "$root/tests/tool_calculation_tests.cpp" ]]; then
+                echo "$root"
+                return 0
+              fi
+            done < <(find "$base" -type f -path '*/src/tools/ToolCalculations.cpp' -print0)
+            return 1
+          }
+          PROJECT_DIR="$(find_project_root "$WORKSPACE" || true)"
+          if [[ -z "$PROJECT_DIR" ]]; then
+            ARCHIVE="$(find "$WORKSPACE" -type f -iname '*ROOT-AND-ZIP-FIXED-SOURCE*.zip' -print -quit)"
+            if [[ -z "$ARCHIVE" ]]; then
+              ARCHIVE="$(find "$WORKSPACE" -type f -iname '*CI-FINAL-SOURCE*.zip' -print -quit)"
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              while IFS= read -r candidate; do
+                ARCHIVE_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
+                if grep -qE '(^|/)CMakeLists\.txt$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)src/tools/ToolCalculations\.cpp$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/source_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/ui_micro_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)tests/tool_calculation_tests\.cpp$' <<<"$ARCHIVE_ENTRIES"; then
+                  ARCHIVE="$candidate"
+                  break
+                fi
+              done < <(find "$WORKSPACE" -type f -iname '*.zip' -print | sort -r)
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              echo 'ERROR: No C++ project source tree or source ZIP found in repository.' >&2
+              find "$WORKSPACE" -maxdepth 5 -type f | sort | head -n 250 >&2
+              exit 1
+            fi
+            echo "Extracting source archive: $ARCHIVE"
+            EXTRACT_DIR="${RUNNER_TEMP:-/tmp}/sa-calculator-source-${GITHUB_RUN_ID:-local}-${GITHUB_JOB:-job}"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+            PROJECT_DIR="$(find_project_root "$EXTRACT_DIR" || true)"
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo 'ERROR: Source archive extracted, but a valid project root was not found.' >&2
+            find "${EXTRACT_DIR:-$WORKSPACE}" -maxdepth 6 -type f | sort | head -n 250 >&2
+            exit 1
+          fi
+          if [[ "$PROJECT_DIR" != "$WORKSPACE" ]]; then
+            echo "Using project source root: $PROJECT_DIR"
+            tar --exclude='./.github' -C "$PROJECT_DIR" -cf - . | tar -C "$WORKSPACE" -xf -
+          else
+            echo "Project source is already at workspace root: $WORKSPACE"
+          fi
+          test -f "$WORKSPACE/CMakeLists.txt"
+          test -f "$WORKSPACE/scripts/source_contract_audit.py"
+          test -f "$WORKSPACE/scripts/ui_micro_contract_audit.py"
+          test -f "$WORKSPACE/tests/tool_calculation_tests.cpp"
+          test -f "$WORKSPACE/src/tools/ToolCalculations.cpp"
+          echo 'Project source root is ready.'
+      - name: Report compiler version
+        run: g++ --version
+      - name: Compile with UBSan and strict warnings
+        run: >-
+          g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror
+          -fsanitize=undefined -fno-sanitize-recover=all
+          tests/tool_calculation_tests.cpp src/tools/ToolCalculations.cpp
+          -o sa_tool_tests_ubsan
+      - name: Run sanitizer regression suite
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          ./sa_tool_tests_ubsan
+
+  portable-asan:
+    name: Portable AddressSanitizer and UndefinedBehaviorSanitizer tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Locate or extract project source (root, nested folder, or source ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+          find_project_root() {
+            local base="$1" candidate root
+            if [[ -f "$base/CMakeLists.txt" && -f "$base/src/tools/ToolCalculations.cpp" ]]; then
+              echo "$base"
+              return 0
+            fi
+            while IFS= read -r -d '' candidate; do
+              root="${candidate%/src/tools/ToolCalculations.cpp}"
+              if [[ -f "$root/CMakeLists.txt" && -f "$root/scripts/source_contract_audit.py" && -f "$root/tests/tool_calculation_tests.cpp" ]]; then
+                echo "$root"
+                return 0
+              fi
+            done < <(find "$base" -type f -path '*/src/tools/ToolCalculations.cpp' -print0)
+            return 1
+          }
+          PROJECT_DIR="$(find_project_root "$WORKSPACE" || true)"
+          if [[ -z "$PROJECT_DIR" ]]; then
+            ARCHIVE="$(find "$WORKSPACE" -type f -iname '*ROOT-AND-ZIP-FIXED-SOURCE*.zip' -print -quit)"
+            if [[ -z "$ARCHIVE" ]]; then
+              ARCHIVE="$(find "$WORKSPACE" -type f -iname '*CI-FINAL-SOURCE*.zip' -print -quit)"
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              while IFS= read -r candidate; do
+                ARCHIVE_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
+                if grep -qE '(^|/)CMakeLists\.txt$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)src/tools/ToolCalculations\.cpp$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/source_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/ui_micro_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)tests/tool_calculation_tests\.cpp$' <<<"$ARCHIVE_ENTRIES"; then
+                  ARCHIVE="$candidate"
+                  break
+                fi
+              done < <(find "$WORKSPACE" -type f -iname '*.zip' -print | sort -r)
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              echo 'ERROR: No C++ project source tree or source ZIP found in repository.' >&2
+              find "$WORKSPACE" -maxdepth 5 -type f | sort | head -n 250 >&2
+              exit 1
+            fi
+            echo "Extracting source archive: $ARCHIVE"
+            EXTRACT_DIR="${RUNNER_TEMP:-/tmp}/sa-calculator-source-${GITHUB_RUN_ID:-local}-${GITHUB_JOB:-job}"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+            PROJECT_DIR="$(find_project_root "$EXTRACT_DIR" || true)"
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo 'ERROR: Source archive extracted, but a valid project root was not found.' >&2
+            find "${EXTRACT_DIR:-$WORKSPACE}" -maxdepth 6 -type f | sort | head -n 250 >&2
+            exit 1
+          fi
+          if [[ "$PROJECT_DIR" != "$WORKSPACE" ]]; then
+            echo "Using project source root: $PROJECT_DIR"
+            tar --exclude='./.github' -C "$PROJECT_DIR" -cf - . | tar -C "$WORKSPACE" -xf -
+          else
+            echo "Project source is already at workspace root: $WORKSPACE"
+          fi
+          test -f "$WORKSPACE/CMakeLists.txt"
+          test -f "$WORKSPACE/scripts/source_contract_audit.py"
+          test -f "$WORKSPACE/scripts/ui_micro_contract_audit.py"
+          test -f "$WORKSPACE/tests/tool_calculation_tests.cpp"
+          test -f "$WORKSPACE/src/tools/ToolCalculations.cpp"
+          echo 'Project source root is ready.'
+      - name: Compile with ASan and UBSan
+        run: >-
+          g++ -std=c++20 -Wall -Wextra -Wpedantic -Werror
+          -fsanitize=address,undefined -fno-omit-frame-pointer
+          -fno-sanitize-recover=all
+          tests/tool_calculation_tests.cpp src/tools/ToolCalculations.cpp
+          -o sa_tool_tests_sanitized
+      - name: Run memory and undefined-behavior checks
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          ./sa_tool_tests_sanitized
+
+  native-tests:
+    name: Linux Qt build and regression tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Locate or extract project source (root, nested folder, or source ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+          find_project_root() {
+            local base="$1" candidate root
+            if [[ -f "$base/CMakeLists.txt" && -f "$base/src/tools/ToolCalculations.cpp" ]]; then
+              echo "$base"
+              return 0
+            fi
+            while IFS= read -r -d '' candidate; do
+              root="${candidate%/src/tools/ToolCalculations.cpp}"
+              if [[ -f "$root/CMakeLists.txt" && -f "$root/scripts/source_contract_audit.py" && -f "$root/tests/tool_calculation_tests.cpp" ]]; then
+                echo "$root"
+                return 0
+              fi
+            done < <(find "$base" -type f -path '*/src/tools/ToolCalculations.cpp' -print0)
+            return 1
+          }
+          PROJECT_DIR="$(find_project_root "$WORKSPACE" || true)"
+          if [[ -z "$PROJECT_DIR" ]]; then
+            ARCHIVE="$(find "$WORKSPACE" -type f -iname '*ROOT-AND-ZIP-FIXED-SOURCE*.zip' -print -quit)"
+            if [[ -z "$ARCHIVE" ]]; then
+              ARCHIVE="$(find "$WORKSPACE" -type f -iname '*CI-FINAL-SOURCE*.zip' -print -quit)"
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              while IFS= read -r candidate; do
+                ARCHIVE_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
+                if grep -qE '(^|/)CMakeLists\.txt$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)src/tools/ToolCalculations\.cpp$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/source_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/ui_micro_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)tests/tool_calculation_tests\.cpp$' <<<"$ARCHIVE_ENTRIES"; then
+                  ARCHIVE="$candidate"
+                  break
+                fi
+              done < <(find "$WORKSPACE" -type f -iname '*.zip' -print | sort -r)
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              echo 'ERROR: No C++ project source tree or source ZIP found in repository.' >&2
+              find "$WORKSPACE" -maxdepth 5 -type f | sort | head -n 250 >&2
+              exit 1
+            fi
+            echo "Extracting source archive: $ARCHIVE"
+            EXTRACT_DIR="${RUNNER_TEMP:-/tmp}/sa-calculator-source-${GITHUB_RUN_ID:-local}-${GITHUB_JOB:-job}"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+            PROJECT_DIR="$(find_project_root "$EXTRACT_DIR" || true)"
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo 'ERROR: Source archive extracted, but a valid project root was not found.' >&2
+            find "${EXTRACT_DIR:-$WORKSPACE}" -maxdepth 6 -type f | sort | head -n 250 >&2
+            exit 1
+          fi
+          if [[ "$PROJECT_DIR" != "$WORKSPACE" ]]; then
+            echo "Using project source root: $PROJECT_DIR"
+            tar --exclude='./.github' -C "$PROJECT_DIR" -cf - . | tar -C "$WORKSPACE" -xf -
+          else
+            echo "Project source is already at workspace root: $WORKSPACE"
+          fi
+          test -f "$WORKSPACE/CMakeLists.txt"
+          test -f "$WORKSPACE/scripts/source_contract_audit.py"
+          test -f "$WORKSPACE/scripts/ui_micro_contract_audit.py"
+          test -f "$WORKSPACE/tests/tool_calculation_tests.cpp"
+          test -f "$WORKSPACE/src/tools/ToolCalculations.cpp"
+          echo 'Project source root is ready.'
+      - name: Install Linux Qt runtime dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          qt_runtime_packages=(
+            libgl1-mesa-dev
+            libxkbcommon-x11-0
+            libxcb-cursor0
+            libxcb-icccm4
+            libxcb-image0
+            libxcb-keysyms1
+            libxcb-randr0
+            libxcb-render-util0
+            libxcb-shape0
+            libxcb-xinerama0
+            libxcb-xfixes0
+            tzdata
+          )
+          sudo apt-get install -y --no-install-recommends "${qt_runtime_packages[@]}"
+      - name: Install pinned Python and aqtinstall directly
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+      - name: Install Qt desktop kit with pinned aqtinstall
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check 'aqtinstall==3.3.0'
+          QT_INSTALL_ROOT="$RUNNER_TEMP/Qt"
+          python -m aqt install-qt linux desktop 6.8.3 linux_gcc_64 --outputdir "$QT_INSTALL_ROOT"
+          QT_ROOT="$QT_INSTALL_ROOT/6.8.3/gcc_64"
+          test -f "$QT_ROOT/lib/cmake/Qt6/Qt6Config.cmake"
+          {
+            echo "QT_ROOT_DIR=$QT_ROOT"
+            echo "CMAKE_PREFIX_PATH=$QT_ROOT"
+          } >> "$GITHUB_ENV"
+      - name: Verify Qt and native build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake
+          command -v ninja
+          qmake6 -query QT_VERSION || true
+          test -f "$QT_ROOT_DIR/lib/cmake/Qt6/Qt6Config.cmake"
+          cmake --version
+          ninja --version
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  android-arm64:
+    name: Android ARM64 APK
+    needs:
+      - source-contract-audit
+      - workflow-lint
+      - portable-tool-tests
+      - portable-clang-tests
+      - portable-ubsan
+      - portable-asan
+      - native-tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 70
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Locate or extract project source (root, nested folder, or source ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORKSPACE="${GITHUB_WORKSPACE:-$PWD}"
+          find_project_root() {
+            local base="$1" candidate root
+            if [[ -f "$base/CMakeLists.txt" && -f "$base/src/tools/ToolCalculations.cpp" ]]; then
+              echo "$base"
+              return 0
+            fi
+            while IFS= read -r -d '' candidate; do
+              root="${candidate%/src/tools/ToolCalculations.cpp}"
+              if [[ -f "$root/CMakeLists.txt" && -f "$root/scripts/source_contract_audit.py" && -f "$root/tests/tool_calculation_tests.cpp" ]]; then
+                echo "$root"
+                return 0
+              fi
+            done < <(find "$base" -type f -path '*/src/tools/ToolCalculations.cpp' -print0)
+            return 1
+          }
+          PROJECT_DIR="$(find_project_root "$WORKSPACE" || true)"
+          if [[ -z "$PROJECT_DIR" ]]; then
+            ARCHIVE="$(find "$WORKSPACE" -type f -iname '*ROOT-AND-ZIP-FIXED-SOURCE*.zip' -print -quit)"
+            if [[ -z "$ARCHIVE" ]]; then
+              ARCHIVE="$(find "$WORKSPACE" -type f -iname '*CI-FINAL-SOURCE*.zip' -print -quit)"
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              while IFS= read -r candidate; do
+                ARCHIVE_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
+                if grep -qE '(^|/)CMakeLists\.txt$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)src/tools/ToolCalculations\.cpp$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/source_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)scripts/ui_micro_contract_audit\.py$' <<<"$ARCHIVE_ENTRIES" \
+                  && grep -qE '(^|/)tests/tool_calculation_tests\.cpp$' <<<"$ARCHIVE_ENTRIES"; then
+                  ARCHIVE="$candidate"
+                  break
+                fi
+              done < <(find "$WORKSPACE" -type f -iname '*.zip' -print | sort -r)
+            fi
+            if [[ -z "$ARCHIVE" ]]; then
+              echo 'ERROR: No C++ project source tree or source ZIP found in repository.' >&2
+              find "$WORKSPACE" -maxdepth 5 -type f | sort | head -n 250 >&2
+              exit 1
+            fi
+            echo "Extracting source archive: $ARCHIVE"
+            EXTRACT_DIR="${RUNNER_TEMP:-/tmp}/sa-calculator-source-${GITHUB_RUN_ID:-local}-${GITHUB_JOB:-job}"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+            PROJECT_DIR="$(find_project_root "$EXTRACT_DIR" || true)"
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo 'ERROR: Source archive extracted, but a valid project root was not found.' >&2
+            find "${EXTRACT_DIR:-$WORKSPACE}" -maxdepth 6 -type f | sort | head -n 250 >&2
+            exit 1
+          fi
+          if [[ "$PROJECT_DIR" != "$WORKSPACE" ]]; then
+            echo "Using project source root: $PROJECT_DIR"
+            tar --exclude='./.github' -C "$PROJECT_DIR" -cf - . | tar -C "$WORKSPACE" -xf -
+          else
+            echo "Project source is already at workspace root: $WORKSPACE"
+          fi
+          test -f "$WORKSPACE/CMakeLists.txt"
+          test -f "$WORKSPACE/scripts/source_contract_audit.py"
+          test -f "$WORKSPACE/scripts/ui_micro_contract_audit.py"
+          test -f "$WORKSPACE/tests/tool_calculation_tests.cpp"
+          test -f "$WORKSPACE/src/tools/ToolCalculations.cpp"
+          echo 'Project source root is ready.'
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK_ROOT"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+          } >> "$GITHUB_ENV"
+          SDKMANAGER="$(command -v sdkmanager)"
+          test -x "$SDKMANAGER"
+          # Google retired the legacy "tools" package. setup-android supplies
+          # current command-line tools; install only published SDK package IDs.
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.3.13750724"
+          test -f "$SDK_ROOT/platforms/android-36/android.jar"
+          test -x "$SDK_ROOT/build-tools/36.0.0/aapt"
+          test -x "$SDK_ROOT/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+      - name: Install pinned Python and aqtinstall directly
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+      - name: Install Qt desktop host tools and Android ARM64 kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check 'aqtinstall==3.3.0'
+          QT_INSTALL_ROOT="$RUNNER_TEMP/Qt"
+          python -m aqt install-qt linux desktop 6.8.3 linux_gcc_64 --outputdir "$QT_INSTALL_ROOT"
+          python -m aqt install-qt linux android 6.8.3 android_arm64_v8a --outputdir "$QT_INSTALL_ROOT"
+          QT_HOST_ROOT="$QT_INSTALL_ROOT/6.8.3/gcc_64"
+          QT_ANDROID_ROOT="$QT_INSTALL_ROOT/6.8.3/android_arm64_v8a"
+          test -f "$QT_HOST_ROOT/lib/cmake/Qt6/Qt6Config.cmake"
+          test -f "$QT_ANDROID_ROOT/lib/cmake/Qt6/Qt6Config.cmake"
+          {
+            echo "QT_HOST_PATH=$QT_HOST_ROOT"
+            echo "QT_ROOT_DIR=$QT_ANDROID_ROOT"
+          } >> "$GITHUB_ENV"
+      - name: Verify Android Qt, SDK, NDK and default libc++ configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "QT_ROOT_DIR=$QT_ROOT_DIR"
+          echo "QT_HOST_PATH=$QT_HOST_PATH"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          test -f "$QT_ROOT_DIR/lib/cmake/Qt6/Qt6Config.cmake"
+          test -f "$QT_HOST_PATH/lib/cmake/Qt6/Qt6Config.cmake"
+          ANDROID_NDK="$ANDROID_SDK_ROOT/ndk/27.3.13750724"
+          NDK_TOOLCHAIN="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          NDK_CLANG="$NDK_TOOLCHAIN/bin/clang++"
+          NDK_SYSROOT="$NDK_TOOLCHAIN/sysroot"
+          test -x "$NDK_CLANG"
+          # Let the NDK Clang driver supply its complete libc++ and C sysroot
+          # include search order. Do not override the standard include paths:
+          # libc++ requires its own stdlib.h wrapper and the matching C headers.
+          unset CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH OBJC_INCLUDE_PATH
+          cat > "$RUNNER_TEMP/android-stdlib-probe.cpp" <<'EOF'
+          #include <cstdlib>
+          #include <cmath>
+          #include <algorithm>
+          #include <string>
+          #include <vector>
+          int main() { return std::abs(-2) == 2 && std::isfinite(1.0) ? 0 : 1; }
+          EOF
+          # Put libc++'s wrapper headers ahead of the C sysroot headers. Use -I
+          # (not -isystem and not -nostdinc++) so libc++'s <cstdlib> include-next
+          # resolves sysroot/usr/include/c++/v1/stdlib.h before the C stdlib.h.
+          LIBCXX_INCLUDE="$NDK_SYSROOT/usr/include/c++/v1"
+          test -f "$LIBCXX_INCLUDE/stdlib.h"
+          "$NDK_CLANG" --target=aarch64-linux-android28 --sysroot="$NDK_SYSROOT" \
+            -I"$LIBCXX_INCLUDE" \
+            -std=c++20 -Wall -Wextra -Werror \
+            -H -c "$RUNNER_TEMP/android-stdlib-probe.cpp" \
+            -o "$RUNNER_TEMP/android-stdlib-probe.o" 2> "$RUNNER_TEMP/android-stdlib-probe.headers.log"
+          grep -F "$LIBCXX_INCLUDE/stdlib.h" "$RUNNER_TEMP/android-stdlib-probe.headers.log"
+          {
+            echo "ANDROID_NDK=$ANDROID_NDK"
+            echo "ANDROID_NDK_TOOLCHAIN=$NDK_TOOLCHAIN"
+            echo "ANDROID_NDK_SYSROOT=$NDK_SYSROOT"
+          } >> "$GITHUB_ENV"
+      - name: Configure Android build
+        shell: bash
+        run: |
+          set -euo pipefail
+          QT_ANDROID_ROOT="${QT_ROOT_DIR}"
+          QT_HOST_ROOT="${QT_HOST_PATH}"
+          test -f "$QT_ANDROID_ROOT/lib/cmake/Qt6/Qt6Config.cmake"
+          test -f "$QT_HOST_ROOT/lib/cmake/Qt6/Qt6Config.cmake"
+          test -d "$ANDROID_NDK"
+          # Keep the NDK compiler driver's default libc++/sysroot include order.
+          # Manually overriding C++ include paths breaks libc++'s stdlib.h wrapper.
+          unset CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH OBJC_INCLUDE_PATH
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$QT_ANDROID_ROOT/lib/cmake/Qt6/qt.toolchain.cmake" \
+            -DQT_HOST_PATH="$QT_HOST_ROOT" \
+            -DANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" \
+            -DANDROID_NDK="$ANDROID_NDK" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_HAVE_LIBC_PTHREAD=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DBUILD_TESTING=OFF
+      - name: Build Android APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH OBJC_INCLUDE_PATH
+          test -s build-android/compile_commands.json
+          cmake --build build-android --target apk --parallel 2
+      - name: Collect APK and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          APK="dist/SA-Calculator-CPP-v2.6.0-Android-ARM64.apk"
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          GRADLE_APK="build-android/android-build/build/outputs/apk/release/android-build-release-unsigned.apk"
+          QT_ALIAS_APK="build-android/android-build/sa_calculator.apk"
+          # Qt's Android deployment creates the Gradle release APK and may also
+          # copy the same package to android-build/sa_calculator.apk. These are
+          # two output paths for one build, not two competing deliverables.
+          # Prefer the canonical Gradle release output; use Qt's alias only as
+          # a fallback for Qt versions that do not leave the Gradle path behind.
+          mapfile -t FOUND_APKS < <(find build-android -type f -name '*.apk' -print | sort)
+          for candidate in "${FOUND_APKS[@]}"; do
+            case "$candidate" in
+              "$GRADLE_APK"|"$QT_ALIAS_APK") ;;
+              *) printf 'Unexpected APK output: %s\n' "$candidate" >&2; exit 1 ;;
+            esac
+          done
+          if [[ -s "$GRADLE_APK" ]]; then
+            RAW_APK="$GRADLE_APK"
+            echo "Selected canonical Gradle release APK: $RAW_APK"
+          elif [[ -s "$QT_ALIAS_APK" ]]; then
+            RAW_APK="$QT_ALIAS_APK"
+            echo "Gradle release path absent; using Qt APK alias: $RAW_APK"
+          else
+            echo 'No expected Android APK output was produced.' >&2
+            printf 'Discovered APK files:\n%s\n' "${FOUND_APKS[@]:-<none>}" >&2
+            exit 1
+          fi
+          # If both paths exist, validate that each is a readable APK for this
+          # application. Do not fail merely because Qt retained a second copy.
+          for candidate in "${FOUND_APKS[@]}"; do
+            "$BUILD_TOOLS/aapt" dump badging "$candidate" > "$RUNNER_TEMP/apk-candidate-badging.txt"
+            grep -Fq "package: name='com.sacalculator.app'" "$RUNNER_TEMP/apk-candidate-badging.txt" || {
+              echo "APK candidate has an unexpected package: $candidate" >&2; exit 1;
+            }
+            grep -Fq "native-code: 'arm64-v8a'" "$RUNNER_TEMP/apk-candidate-badging.txt" || {
+              echo "APK candidate is not ARM64: $candidate" >&2; exit 1;
+            }
+          done
+          cp "$RAW_APK" "$RUNNER_TEMP/SA-Calculator-unsigned.apk"
+          # Align before signing; signing must be the final APK mutation.
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RUNNER_TEMP/SA-Calculator-unsigned.apk" "$APK"
+          "$BUILD_TOOLS/zipalign" -c -p 4 "$APK"
+          "$BUILD_TOOLS/aapt" dump badging "$APK" > dist/APK-METADATA.txt
+          # Validate immutable application identity and Android compatibility metadata.
+          grep -Fq "package: name='com.sacalculator.app' versionCode='1099160' versionName='2.6.0-cpp-integration-polish'" dist/APK-METADATA.txt || {
+            echo 'ERROR: APK package/version identity does not match this release.' >&2
+            cat dist/APK-METADATA.txt >&2
+            exit 1
+          }
+          grep -Fq "sdkVersion:'28'" dist/APK-METADATA.txt || {
+            echo 'ERROR: APK minimum SDK is not 28.' >&2; cat dist/APK-METADATA.txt >&2; exit 1;
+          }
+          grep -Fq "targetSdkVersion:'36'" dist/APK-METADATA.txt || {
+            echo 'ERROR: APK target SDK is not 36.' >&2; cat dist/APK-METADATA.txt >&2; exit 1;
+          }
+          grep -Fq "native-code: 'arm64-v8a'" dist/APK-METADATA.txt || {
+            echo 'ERROR: APK does not contain the arm64-v8a native ABI.' >&2
+            cat dist/APK-METADATA.txt >&2
+            exit 1
+          }
+          # aapt may omit application-label when Qt emits the label through a
+          # localized/resource-backed manifest entry. Do not reject a valid APK
+          # solely because the human-readable label is absent from badging output.
+          if grep -Eq "^application-label(-[[:alnum:]_-]+)?:'SA Calculator'$" dist/APK-METADATA.txt; then
+            echo "Verified application label: SA Calculator"
+          else
+            echo 'WARNING: aapt did not expose the expected display label in badging output.'
+            echo 'Package identity, version, SDK levels and ARM64 ABI remain strictly verified.'
+            grep -E '^application-label' dist/APK-METADATA.txt || true
+          fi
+          "$BUILD_TOOLS/aapt" dump permissions "$APK" > dist/APK-PERMISSIONS.txt
+          grep -F "android.permission.INTERNET" dist/APK-PERMISSIONS.txt
+          unzip -t "$APK"
+          sha256sum "$APK" > dist/SHA256SUMS.txt
+      - name: Optional production signing (requires repository secrets)
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK="dist/SA-Calculator-CPP-v2.6.0-Android-ARM64.apk"
+          configured=0
+          for value in "$ANDROID_KEYSTORE_BASE64" "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD"; do
+            [[ -n "$value" ]] && configured=$((configured + 1))
+          done
+          if [[ "$configured" -ne 0 && "$configured" -ne 4 ]]; then
+            echo 'Configure all four Android signing secrets or none of them.' >&2
+            exit 1
+          fi
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          if [[ "$configured" -eq 4 ]]; then
+            # Production signing: owner-managed keystore and credentials.
+            trap 'rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/release-signed.apk"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            test -s "$RUNNER_TEMP/release.jks"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$RUNNER_TEMP/release.jks" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --min-sdk-version 28 \
+              --out "$RUNNER_TEMP/release-signed.apk" "$APK"
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/release-signed.apk"
+            mv "$RUNNER_TEMP/release-signed.apk" "$APK"
+            APK_SIGNING_STATUS=production-signed
+          else
+            # Qt's Gradle Release output is unsigned. Never publish it as an
+            # installable APK: create a conventional Android debug keystore and
+            # sign the aligned APK so sideload installation works without secrets.
+            trap 'rm -f "$RUNNER_TEMP/android-debug.keystore" "$RUNNER_TEMP/debug-signed.apk"' EXIT
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/android-debug.keystore" \
+              -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname 'CN=Android Debug,O=Android,C=US' \
+              -noprompt
+            test -s "$RUNNER_TEMP/android-debug.keystore"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$RUNNER_TEMP/android-debug.keystore" \
+              --ks-key-alias androiddebugkey \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --min-sdk-version 28 \
+              --out "$RUNNER_TEMP/debug-signed.apk" "$APK"
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/debug-signed.apk"
+            mv "$RUNNER_TEMP/debug-signed.apk" "$APK"
+            APK_SIGNING_STATUS=debug-signed
+            echo 'No production signing secrets configured; APK was signed with an ephemeral debug key for sideload testing. This is not a production release signature.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'DEBUG-SIGNED (ephemeral key; uninstall an older differently-signed copy before installing)' > dist/SIGNING-STATUS.txt
+          fi
+          echo "APK_SIGNING=$APK_SIGNING_STATUS" >> "$GITHUB_ENV"
+          sha256sum "$APK" > dist/SHA256SUMS.txt
+      - name: Verify final APK archive and report final checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="dist/SA-Calculator-CPP-v2.6.0-Android-ARM64.apk"
+          BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/36.0.0"
+          test -s "$APK"
+          unzip -t "$APK"
+          "$BUILD_TOOLS/zipalign" -c -p 4 "$APK"
+          # Every artifact uploaded under the APK filename must be signed.
+          # Verification is mandatory for both production and debug-signed builds.
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          if [[ "${APK_SIGNING:-}" != "production-signed" && "${APK_SIGNING:-}" != "debug-signed" ]]; then
+            echo "ERROR: APK signing status is missing or invalid: ${APK_SIGNING:-unset}" >&2
+            exit 1
+          fi
+          sha256sum "$APK" > dist/SHA256SUMS.txt
+          {
+            echo '### Android ARM64 artifact'
+            echo '- ABI: arm64-v8a'
+            echo '- Min SDK: 28'
+            echo '- Target SDK: 36'
+            echo "- Signing: ${APK_SIGNING:-not verified}"
+            echo '- Zip alignment: verified'
+            cat dist/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SA-Calculator-CPP-v2.6.0-Android-ARM64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
